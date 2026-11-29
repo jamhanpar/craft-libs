@@ -620,7 +620,7 @@ pub(crate) fn run<C: Component>(
             cx.cancel(CancelReason::HostChanged);
         }
         let widget = adapter::text_id(id, part.key);
-        crate::runtime::egui::text_edit::clear_history(&ctx, widget);
+        adapter::clear_history(&ctx, widget);
         crate::runtime::ime::request_interrupt(&ctx, widget);
         // Input was folded before this part ran; discard events already queued for the old target too.
         let _ = crate::runtime::ime::take(&ctx, widget, false);
@@ -676,6 +676,7 @@ pub(crate) fn run<C: Component>(
     let caret = adapter::caret_byte(&ctx, widget, state.draft.as_deref().unwrap_or(out.layout.full()));
     *cx.core.memory.shown::<TextState>(state_id) = state;
     let mut outcome = resolved.outcome;
+    outcome.origin = out.origin;
     outcome.layout = Some(out.layout);
     outcome.caret_visible = caret_visible;
     outcome.composing = crate::runtime::ime::composing(&ctx, widget);
