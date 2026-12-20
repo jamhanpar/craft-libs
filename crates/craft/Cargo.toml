@@ -39,6 +39,7 @@ craft-ecproj-format = { workspace = true, optional = true }
 craft-font-catalog = { workspace = true, optional = true }
 craft-font-manager = { workspace = true, optional = true }
 craft-font-os-windows = { workspace = true, optional = true }
+craft-font-source = { workspace = true, optional = true }
 craft-font-store = { workspace = true, optional = true }
 craft-font-subset = { workspace = true, optional = true }
 craft-imaging = { workspace = true, optional = true }
@@ -117,6 +118,7 @@ craft-latex = { workspace = true, optional = true }
 craft-lottie = { workspace = true, optional = true }
 craft-markdown = { workspace = true, optional = true }
 craft-material-graph = { workspace = true, optional = true }
+craft-material-source = { workspace = true, optional = true }
 craft-materialx = { workspace = true, optional = true }
 craft-math = { workspace = true, optional = true }
 craft-mesh = { workspace = true, optional = true }
@@ -264,6 +266,7 @@ craft-objects = { workspace = true, optional = true }
 craft-font-info = { workspace = true, optional = true }
 craft-publish = { workspace = true, optional = true }
 craft-machine = { workspace = true, optional = true }
+craft-font-cff2 = { workspace = true, optional = true }
 
 [features]
 ui = [
@@ -554,6 +557,8 @@ flow = ["dep:craft-flow"]
 font-catalog = ["dep:craft-font-catalog"]
 font-catalog-system = ["font-catalog", "craft-font-catalog/system"]
 
+font-cff2 = ["dep:craft-font-cff2"]
+
 font-features = ["dep:craft-font-features"]
 
 font-info = ["dep:craft-font-info"]
@@ -563,6 +568,8 @@ font-manager-subset = ["font-manager", "craft-font-manager/subset"]
 
 font-os-windows = ["dep:craft-font-os-windows"]
 font-os-windows-test-support = ["font-os-windows", "craft-font-os-windows/test-support"]
+
+font-source = ["dep:craft-font-source"]
 
 font-store = ["dep:craft-font-store"]
 font-store-bundled-index = ["font-store", "craft-font-store/bundled-index"]
@@ -716,6 +723,9 @@ macho-serde = ["macho", "craft-macho/serde"]
 markdown = ["dep:craft-markdown"]
 
 material-graph = ["dep:craft-material-graph"]
+
+material-source = ["dep:craft-material-source"]
+material-source-net = ["material-source", "craft-material-source/net"]
 
 materialx = ["dep:craft-materialx"]
 
