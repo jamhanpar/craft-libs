@@ -34,7 +34,7 @@ mod sizing;
 
 use bar::panel_names;
 
-pub(super) use bar::{BarRecord, CHEVRON, ColumnGrip, bar_band, bar_name, bar_slots, describe_chevron, paint_chevron, show_bar};
+pub(super) use bar::{BarRecord, CHEVRON, ColumnGrip, bar_band, bar_name, bar_slots, describe_chevron, paint_chevron, points_right, show_bar};
 pub use sizing::{
     GroupSize, column_cells, column_scrolls, fit_widths, group_heights, scale_widths, stacked, stacked_height, stacked_saved_height, width_bounds,
 };
@@ -617,6 +617,11 @@ impl<P: Value + Debug + Hash + 'static> Component for DockColumn<'_, P> {
 
     fn content_env(&self, cx: &Cx<'_, Self>, values: &mut AppValues) {
         values.set(EdgeReach(self.edge_reach(cx.style).unwrap_or(0.0)));
+    }
+
+    /// The arrow collapses the column, and the collapsed column's arrow in its place expands it.
+    fn flips_on_activation(&self, _: &Cx<'_, Self>, part: Option<craft_behavior::PartRef>) -> bool {
+        part.is_some_and(|part| part.key == CHEVRON)
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
