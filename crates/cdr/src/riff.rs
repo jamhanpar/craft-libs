@@ -4,12 +4,14 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
+use std::io::{self, Read as _};
+use std::ops::Range;
 
 use crate::bytes::{Rd, u32_at};
+use crate::input::{Bytes, Cached};
 use crate::layout;
 use crate::limits::Budget;
-use crate::package::Streams;
+use crate::package::{Reads, Streams};
 use crate::{Error, Warning};
 
 pub(crate) const LIST: [u8; 4] = *b"LIST";
@@ -45,11 +47,16 @@ impl Chunk {
     pub(crate) fn in_stream(&self) -> bool {
         self.src > 0
     }
+
+    /// Whether the payload holds no bytes.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// Every chunk of a file, and the bytes they point into.
 pub(crate) struct Index<'a> {
-    input: &'a [u8],
+    input: Cached<'a>,
     inflated: Vec<u8>,
     chunks: Vec<Chunk>,
     /// The version the form type names: hundreds, as `vrsn` stores it (0 when the `vrsn` chunk
@@ -59,6 +66,8 @@ pub(crate) struct Index<'a> {
     streams: Option<Streams<'a>>,
     /// Bytes that inflating may still produce.
     left: Cell<usize>,
+    /// Bytes that inflating data streams for the blends alone may still produce.
+    blends_left: Cell<usize>,
     /// The bytes redirected lists have taken: (package member, start) to end.
     lists: Cell<BTreeMap<(usize, usize), usize>>,
     /// The bytes other redirected chunks have taken, the same way.
@@ -139,17 +148,26 @@ pub(crate) fn form_version(form: [u8; 4]) -> Option<u16> {
     }
 }
 
+/// The bytes of the RIFF header with its form type, which [`is_cdr_riff`] tells a drawing from.
+pub(crate) const HEAD: usize = 12;
+
 /// Does `bytes` start like a RIFF `.cdr` drawing (not the `CDRX` exchange variant)?
 pub(crate) fn is_cdr_riff(bytes: &[u8]) -> bool {
     bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12).and_then(|f| f.try_into().ok()).and_then(form_version).is_some()
 }
 
 impl<'a> Index<'a> {
-    pub(crate) fn build(input: &'a [u8], streams: Option<Streams<'a>>, budget: &mut Budget, warn: &mut Vec<Warning>) -> Result<Self, Error> {
+    pub(crate) fn build(
+        input: impl Into<Bytes<'a>>,
+        streams: Option<Streams<'a>>,
+        budget: &mut Budget,
+        warn: &mut Vec<Warning>,
+    ) -> Result<Self, Error> {
+        let input = Cached::new(input);
         if input.len() > budget.limits.input {
             return Err(Error::Limit("input size"));
         }
-        let mut r = Rd::new(input);
+        let mut r = Rd::new(input.get(0..HEAD).ok_or(Error::NotCdr)?);
         if r.fourcc() != Some(*b"RIFF") {
             return Err(Error::NotCdr);
         }
@@ -173,6 +191,7 @@ impl<'a> Index<'a> {
             form_version: version,
             streams,
             left,
+            blends_left: Cell::new(budget.limits.member.min(budget.limits.inflated)),
             lists: Cell::default(),
             leaves: Cell::default(),
             shared_left: Cell::new(budget.limits.member),
@@ -192,9 +211,18 @@ impl<'a> Index<'a> {
     /// The bytes `start..end` of source `src`, or `None` when the range crosses its end. A data
     /// stream is read on first use.
     fn span(&self, src: u32, start: usize, end: usize) -> Option<&[u8]> {
+        self.span_for(Reads::Drawing, src, start, end)
+    }
+
+    /// [`Index::span`], with what `reads` may inflate for a data stream.
+    fn span_for(&self, reads: Reads, src: u32, start: usize, end: usize) -> Option<&[u8]> {
         if src > 0 {
             let s = self.streams.as_ref()?;
-            return s.get(src as usize - 1, &self.left)?.get(start..end);
+            let left = match reads {
+                Reads::Drawing => &self.left,
+                Reads::Blends => &self.blends_left,
+            };
+            return s.get(src as usize - 1, reads, left)?.get(start..end);
         }
         let n = self.input.len();
         if end <= n {
@@ -206,13 +234,37 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The payload of `c`, empty when it can't be read.
     pub(crate) fn data(&self, c: &Chunk) -> &[u8] {
+        self.data_for(Reads::Drawing, c)
+    }
+
+    /// The ID at the start of a record.
+    pub(crate) fn record_id(&self, c: &Chunk) -> Option<u32> {
+        self.prefix(Reads::Drawing, c).map(u32::from_le_bytes)
+    }
+
+    /// The first `N` bytes of a chunk. Package data streams are read and charged on first use.
+    pub(crate) fn prefix<const N: usize>(&self, reads: Reads, c: &Chunk) -> Option<[u8; N]> {
+        if c.in_stream() {
+            return self.data_for(reads, c).get(..N)?.try_into().ok();
+        }
+        if (c.len as usize) < N {
+            return None;
+        }
         let start = c.start as usize;
-        match self.span(c.src, start, start + c.len as usize) {
+        let end = start.checked_add(N)?;
+        if end <= self.input.len() { self.input.array(start) } else { self.span(0, start, end)?.try_into().ok() }
+    }
+
+    /// [`Index::data`], with what `reads` may inflate for a data stream.
+    pub(crate) fn data_for(&self, reads: Reads, c: &Chunk) -> &[u8] {
+        let start = c.start as usize;
+        match self.span_for(reads, c.src, start, start + c.len as usize) {
             Some(b) => b,
             None => {
                 if let Some(s) = &self.streams
-                    && !self.past_limit(c.src)
+                    && !self.past_limit(c.src, reads)
                 {
                     s.note_damage();
                 }
@@ -221,10 +273,10 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// Was source `src` a data stream left out because it is past a limit? Its chunks are then
-    /// left out with that warning alone.
-    fn past_limit(&self, src: u32) -> bool {
-        src > 0 && self.streams.as_ref().is_some_and(|s| s.past_limit(src as usize - 1))
+    /// Was source `src` a data stream left out for `reads` because it is past a limit? Its chunks
+    /// are then left out with that warning alone.
+    fn past_limit(&self, src: u32, reads: Reads) -> bool {
+        src > 0 && self.streams.as_ref().is_some_and(|s| s.past_limit(src as usize - 1, reads))
     }
 
     pub(crate) fn children(&self, c: &Chunk) -> &[Chunk] {
@@ -442,7 +494,8 @@ impl<'a> Index<'a> {
             };
             return Some((read, next, false));
         }
-        Some((Read::Chunk(self.chunk(id, src, body, size)?), next, false))
+        // A list too short for its form type is lost alone, since its size gives the place of the next.
+        Some((self.chunk(id, src, body, size).map_or(Read::Lost, Read::Chunk), next, false))
     }
 
     /// Chunk `id` whose body is `len` bytes at `body` of source `src`; a list's body starts with
@@ -498,36 +551,54 @@ impl<'a> Index<'a> {
     /// Does the redirect record at `body` of `src` point into a data stream past a limit?
     fn redirect_past_limit(&self, src: u32, body: usize) -> bool {
         let stream = self.span(src, body, body + 4).and_then(|b| u32_at(b, 0));
-        stream.is_some_and(|s| s != INLINE && self.past_limit(s.saturating_add(1)))
+        stream.is_some_and(|s| s != INLINE && self.past_limit(s.saturating_add(1), Reads::Drawing))
     }
 
     /// Inflate the two blocks of a `LIST cmpr` body at `start..end` of `src` (R3) → the chunk
     /// stream and the size pool, as ranges of source 0.
     fn inflate_cmpr(&mut self, src: u32, start: usize, end: usize) -> Result<(usize, usize, (usize, usize)), Error> {
-        let body = self.span(src, start, end).ok_or(Error::Damaged("compressed list"))?;
-        let mut r = Rd::new(body);
-        let c1 = r.u32().ok_or(Error::Damaged("compressed list"))? as usize;
-        r.skip(4).ok_or(Error::Damaged("compressed list"))?;
-        let c2 = r.u32().ok_or(Error::Damaged("compressed list"))? as usize;
-        let block = |at: usize, len: usize| -> Result<&[u8], Error> {
-            let b = body.get(at..at.checked_add(len).ok_or(Error::Damaged("compressed list"))?).ok_or(Error::Damaged("compressed list"))?;
-            let mut h = Rd::new(b);
-            if h.fourcc() != Some(CPNG) || h.fourcc() != Some(CPNG_HEAD) {
+        let base = self.input.len();
+        let [first, second] = self.packed_blocks(src, start, end)?;
+        let stream = self.inflate(src, first)?;
+        let pool = self.inflate(src, second)?;
+        Ok((base + stream.0, base + stream.1, (base + pool.0, base + pool.1)))
+    }
+
+    /// Where the zlib streams of the two blocks are in the `LIST cmpr` body at `start..end` of `src`
+    /// (R3).
+    fn packed_blocks(&self, src: u32, start: usize, end: usize) -> Result<[Range<usize>; 2], Error> {
+        let list = || Error::Damaged("compressed list");
+        let head_end = start.checked_add(12).filter(|&at| at <= end).ok_or_else(list)?;
+        let mut r = Rd::new(self.span(src, start, head_end).ok_or_else(list)?);
+        let c1 = r.u32().ok_or_else(list)? as usize;
+        r.skip(4).ok_or_else(list)?;
+        let c2 = r.u32().ok_or_else(list)? as usize;
+        let block = |at: usize, len: usize| -> Result<Range<usize>, Error> {
+            let stop = at.checked_add(len).filter(|&stop| stop <= end).ok_or_else(list)?;
+            let magic = at.checked_add(8).filter(|&from| from <= stop).and_then(|from| self.span(src, at, from));
+            if magic.is_none_or(|b| b != [CPNG, CPNG_HEAD].concat()) {
                 return Err(Error::Damaged("compressed block"));
             }
-            Ok(b.get(8..).unwrap_or_default())
+            Ok(at + 8..stop)
         };
-        let second_at = c1.checked_add(16).ok_or(Error::Damaged("compressed list"))?;
-        let (first, second) = (block(16, c1)?.to_vec(), block(second_at, c2)?.to_vec());
-        let base = self.input.len();
-        let stream = self.inflate(&first)?;
-        let pool = self.inflate(&second)?;
-        Ok((base + stream.0, base + stream.1, (base + pool.0, base + pool.1)))
+        let first = block(start.checked_add(16).ok_or_else(list)?, c1)?;
+        let second = block(first.end, c2)?;
+        Ok([first, second])
+    }
+
+    /// Inflate the bytes at `at` of `src`. Bytes in the input are read as the decoder needs them.
+    fn inflate(&mut self, src: u32, at: Range<usize>) -> Result<(usize, usize), Error> {
+        let damaged = Error::Damaged("compressed list");
+        if src == 0 && at.end <= self.input.len() {
+            return self.inflate_from(self.input.uncached().part(at).ok_or(damaged)?);
+        }
+        let data = self.span(src, at.start, at.end).ok_or(damaged)?.to_vec();
+        self.inflate_from(data.as_slice())
     }
 
     /// Inflate zlib `data` onto the end of the inflated bytes, within what is left → its range
     /// there.
-    fn inflate(&mut self, data: &[u8]) -> Result<(usize, usize), Error> {
+    fn inflate_from(&mut self, data: impl io::Read) -> Result<(usize, usize), Error> {
         let at = self.inflated.len();
         let left = self.left.get();
         let reader = flate2::read::ZlibDecoder::new(data);
